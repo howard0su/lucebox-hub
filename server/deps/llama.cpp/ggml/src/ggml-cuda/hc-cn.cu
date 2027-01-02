@@ -181,10 +181,9 @@ static __global__ void __launch_bounds__(HC_CN_BLOCK2, 4) hc_combine_norm_f32_b2
     }
 }
 
-// MoE mode: one block per token builds the MoE block output for its columns once, then runs the per-stream body of
-// hc_combine_norm_f32_b256 (same thread mapping, expressions and reduction) for every stream. Bit-exact against
-// DS4_MOE_COMBINE + HC_COMBINE_NORM.
-template <bool DOWN_F16, int KP = (HC_CN_MAX_EMB / 2 + HC_CN_BLOCK2 - 1) / HC_CN_BLOCK2>
+// MoE mode: add the routed and gated shared outputs before updating and normalizing the residual streams.
+// REUSE keeps the MoE sum in registers for all streams of a token. Each stream uses the same reduction order.
+template <bool DOWN_F16, bool REUSE = false, int KP = (HC_CN_MAX_EMB / 2 + HC_CN_BLOCK2 - 1) / HC_CN_BLOCK2>
 static __global__ void __launch_bounds__(HC_CN_BLOCK2, 4) hc_combine_norm_moe_f32_b256(
         const float * inject, const float * residual, const float * gamma,
         const void * down, const float * moe_w, const float * shared, const float * sh_logit,
@@ -193,7 +192,7 @@ static __global__ void __launch_bounds__(HC_CN_BLOCK2, 4) hc_combine_norm_moe_f3
         const int64_t w_s1, const int64_t sh_s1,
         const float s1, const float b1, const float s2, const float b2, const float eps, int8_t * q8) {
     __shared__ float s_sum[32];
-    const int t = blockIdx.x, c = blockIdx.y, tid = threadIdx.x;
+    const int t = blockIdx.x, tid = threadIdx.x;
     float ms[2 * KP];
     const float sig = q4x_sigmoid(sh_logit[t]);
     const float * wr = moe_w + (int64_t) t * w_s1;
@@ -236,9 +235,12 @@ static __global__ void __launch_bounds__(HC_CN_BLOCK2, 4) hc_combine_norm_moe_f3
             }
         }
     }
-    const float x1 = s1 * inject[(int64_t) t * hc + c] + b1;
-    const float x2 = q4x_sigmoid(x1);
-    const float w  = s2 * x2 + b2;
+    const int first = REUSE ? 0 : blockIdx.y;
+    const int end = REUSE ? hc : first + 1;
+    for (int c = first; c < end; ++c) {
+        const float x1 = s1 * inject[(int64_t) t * hc + c] + b1;
+        const float x2 = q4x_sigmoid(x1);
+        const float w  = s2 * x2 + b2;
         const int64_t row = (int64_t) t * hc + c;
         const float * res = residual + row * n_embd;
         float *       dst = out_res  + row * n_embd;
@@ -290,6 +292,10 @@ static __global__ void __launch_bounds__(HC_CN_BLOCK2, 4) hc_combine_norm_moe_f3
                 if (xh) xh[col] = q4x_f2bf(v0);
             }
         }
+        if constexpr (REUSE) {
+            if (c + 1 < end) __syncthreads();
+        }
+    }
 }
 
 void ggml_cuda_op_hc_combine_norm(ggml_backend_cuda_context & ctx, const ggml_cuda_hc_combine_norm_args & a) {
@@ -303,10 +309,15 @@ void ggml_cuda_op_hc_combine_norm(ggml_backend_cuda_context & ctx, const ggml_cu
         GGML_ASSERT(a.moe_w->ne[0] == a.moe_down->ne[1] && ggml_nrows(a.moe_w) == n_tokens);
         GGML_ASSERT(a.moe_shared->ne[0] == n_embd && ggml_nrows(a.moe_shared) == n_tokens && ggml_nelements(a.moe_sh_logit) == n_tokens);
         // moe_down_f16: the routed down rows hold F16 in place (element strides unchanged, 2 bytes each).
+        const bool reuse = n_embd == 2560 && hc == 4 &&
+            ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_OFFSET_AMD + 0x1151;
         auto kern = (n_embd <= 4 * 2 * HC_CN_BLOCK2)
-            ? (a.moe_down_f16 ? hc_combine_norm_moe_f32_b256<true, 4> : hc_combine_norm_moe_f32_b256<false, 4>)
-            : (a.moe_down_f16 ? hc_combine_norm_moe_f32_b256<true>    : hc_combine_norm_moe_f32_b256<false>);
-        kern<<<dim3((unsigned) n_tokens, (unsigned) hc, 1), HC_CN_BLOCK2, 0, ctx.stream()>>>(
+            ? (a.moe_down_f16 ? hc_combine_norm_moe_f32_b256<true, false, 4> : hc_combine_norm_moe_f32_b256<false, false, 4>)
+            : (a.moe_down_f16 ? hc_combine_norm_moe_f32_b256<true> : hc_combine_norm_moe_f32_b256<false>);
+        if (reuse) {
+            kern = a.moe_down_f16 ? hc_combine_norm_moe_f32_b256<true, true, 5> : hc_combine_norm_moe_f32_b256<false, true, 5>;
+        }
+        kern<<<dim3((unsigned) n_tokens, reuse ? 1u : (unsigned) hc, 1), HC_CN_BLOCK2, 0, ctx.stream()>>>(
             (const float *) a.inject->data, (const float *) a.residual->data, (const float *) a.gamma->data,
             (const void *) a.moe_down->data, (const float *) a.moe_w->data, (const float *) a.moe_shared->data,
             (const float *) a.moe_sh_logit->data,

@@ -731,6 +731,42 @@ bool ggml_cuda_luce_q8_memo_on() {
     return on;
 }
 
+#if defined(GGML_USE_HIP)
+// Keep the one-wave reduction order of gfx1151's generic Q8_0 matvec.
+// Pack eight independent output rows into a workgroup for short weight rows.
+template <int NC>
+static __global__ void __launch_bounds__(256) mul_mat_vec_q8_0_wave_rows(
+        const block_q8_0 * weights, const block_q8_1 * activations, float * dst,
+        const int nb, const int rows, const int w_stride, const int x_stride, const int y_stride) {
+    constexpr int waves_per_block = 8;
+    const int row = blockIdx.x * waves_per_block + threadIdx.x / 32;
+    if (row >= rows) return;
+    const int lane = threadIdx.x % 32;
+    const int word = (lane % 4) * 2;
+    const block_q8_0 * w = weights + (int64_t) row * w_stride;
+    float sum[NC] = {};
+    using q8_word = int __attribute__((aligned(2), may_alias));
+    for (int kb = lane / 4; kb < nb; kb += 8) {
+        const auto * codes = reinterpret_cast<const q8_word *>(w[kb].qs) + word;
+        const int v0 = codes[0];
+        const int v1 = codes[1];
+        const float dx = w[kb].d;
+#pragma unroll
+        for (int col = 0; col < NC; ++col) {
+            const block_q8_1 & x = activations[(int64_t) col * x_stride + kb];
+            const int d0 = ggml_cuda_dp4a(v0, get_int_b4(x.qs, word), 0);
+            const int dot = ggml_cuda_dp4a(v1, get_int_b4(x.qs, word + 1), d0);
+            sum[col] += (dx * __low2float(x.ds)) * (float) dot;
+        }
+    }
+#pragma unroll
+    for (int col = 0; col < NC; ++col) {
+        const float value = warp_reduce_sum<32>(sum[col]);
+        if (lane == 0) dst[(int64_t) col * y_stride + row] = value;
+    }
+}
+#endif
+
 void ggml_cuda_mul_mat_vec_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
         const ggml_cuda_mm_fusion_args_host * fusion) {
@@ -1098,6 +1134,30 @@ void ggml_cuda_mul_mat_vec_q(
     }
     const bool rdna4_rows = !ids && src0->type == GGML_TYPE_Q8_0 && dst->op == GGML_OP_MUL_MAT &&
                             dst->op_params[kMulMatRdna4RowsParam] == kMulMatRdna4Rows;
+#if defined(GGML_USE_HIP)
+    if (!rdna4_rows && !ids && !fusion && !vy_is_f32 && kb_off == 0 &&
+        cc == GGML_CUDA_CC_OFFSET_AMD + 0x1151 && src0->type == GGML_TYPE_Q8_0 &&
+        ggml_cuda_info().devices[ctx.device].warp_size == 32 &&
+        nchannels_dst == 1 && ne3 == 1 && ne01 >= 2048 && (ne00 == 320 || ne00 == 640) &&
+        (ncols_dst == 1 || (ggml_cuda_mmvq_batch_invariant() && ncols_dst <= 8))) {
+        const auto launch = [&](auto cols) {
+            mul_mat_vec_q8_0_wave_rows<decltype(cols)::value><<<((ne01 + 7) / 8), 256, 0, stream>>>(
+                (const block_q8_0 *) src0->data, (const block_q8_1 *) src1_q8_d, dst_d, ne00 / QK8_0, ne01,
+                s01, stride_col_y, stride_col_dst);
+        };
+        switch (ncols_dst) {
+            case 1: launch(std::integral_constant<int, 1>{}); break;
+            case 2: launch(std::integral_constant<int, 2>{}); break;
+            case 3: launch(std::integral_constant<int, 3>{}); break;
+            case 4: launch(std::integral_constant<int, 4>{}); break;
+            case 5: launch(std::integral_constant<int, 5>{}); break;
+            case 6: launch(std::integral_constant<int, 6>{}); break;
+            case 7: launch(std::integral_constant<int, 7>{}); break;
+            case 8: launch(std::integral_constant<int, 8>{}); break;
+        }
+        return;
+    }
+#endif
     if (ids && ncols_dst > MMVQ_MAX_MOE_BATCH_SIZE) {
         const size_t y_col_bytes = (size_t) stride_col_y * (vy_is_f32 ? sizeof(float) : sizeof(block_q8_1));
         for (int64_t off = 0; off < ncols_dst; off += MMVQ_MAX_MOE_BATCH_SIZE) {
