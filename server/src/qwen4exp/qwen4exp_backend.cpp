@@ -1734,7 +1734,8 @@ GenerateResult Qwen4ExpBackend::run(const GenerateRequest & req, const DaemonIO 
             cancelled = true;
             return false;
         }
-        return tok != weights_.eos_id && tok != weights_.eos_chat_id && (int) result.tokens.size() < req.n_gen;
+        const bool reached_eos = tok == weights_.eos_id || tok == weights_.eos_chat_id;
+        return (req.ignore_eos || !reached_eos) && (int) result.tokens.size() < req.n_gen;
     };
 
     long long drafts = 0, accepted = 0, steps = 0;
